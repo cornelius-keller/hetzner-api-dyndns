@@ -1,6 +1,6 @@
 #!/bin/sh
 # DynDNS Script for Hetzner DNS by FarrowStrange
-# v2.0
+# v2.1
 #
 # Updated for the new Hetzner Cloud DNS API (https://api.hetzner.cloud/v1),
 # because the old DNS API (dns.hetzner.com/api/v1) was shut down in May 2026.
@@ -32,7 +32,7 @@ parameters:
 
 optional parameters:
   -t  - TTL (Default: 60)
-  -T  - Record type (Default: A)
+  -T  - Primary record type (Default: A) - the other family (A/AAAA) is updated as well, if an address is available.
 
 help:
   -h  - Show Help
@@ -126,6 +126,98 @@ wait_for_action() {
   done
 }
 
+# Creates or updates a single RRSet (type = A or AAAA) using the shared rrsets_json.
+update_rrset() {
+  _ur_type=$1
+  _ur_addr=$2
+
+  logger Info "Updating ${_ur_type} record with ${_ur_addr}"
+
+  _ur_rrset=$(printf '%s' "${rrsets_json}" | jq --compact-output --arg name "${record_name}" --arg type "${_ur_type}" \
+    '.rrsets[] | select(.name == $name and .type == $type)')
+
+  logger Info "RRSet: ${record_name}/${_ur_type}"
+
+  if [ "${_ur_rrset}" = "" ]; then
+    # create a new rrset
+    echo "DNS record \"${record_name}\" does not exist - will be created."
+    _ur_body=$(jq --null-input --arg name "${record_name}" --arg type "${_ur_type}" \
+      --argjson ttl "${record_ttl}" --arg value "${_ur_addr}" \
+      '{name: $name, type: $type, ttl: $ttl, records: [{value: $value}]}')
+
+    if ! api_request POST "/zones/${zone_id}/rrsets" "${_ur_body}"; then
+      logger Error "Unable to create record: \"${record_name}\" (curl error)."
+      return 1
+    fi
+    if [ "${API_HTTP_CODE}" != "201" ]; then
+      logger Error "Unable to create record: \"${record_name}\": HTTP ${API_HTTP_CODE} $(api_error_message)"
+      return 1
+    fi
+
+    _ur_action_id=$(printf '%s' "${API_RESPONSE}" | jq --raw-output '.action.id // empty')
+    if [ "${_ur_action_id}" != "" ] && ! wait_for_action "${_ur_action_id}"; then
+      return 1
+    fi
+    logger Info "DNS record \"${record_name}\" created successfully with ${_ur_addr}"
+  else
+    # check if update is needed
+    _ur_dyn_addr=$(printf '%s' "${_ur_rrset}" | jq --raw-output --arg value "${_ur_addr}" \
+      '.records[] | select((.value | ascii_downcase) == ($value | ascii_downcase)) | .value' | head -n 1)
+    _ur_dyn_ttl=$(printf '%s' "${_ur_rrset}" | jq --raw-output '.ttl // empty')
+
+    if [ "${_ur_dyn_addr}" != "" ]; then
+      logger Info "Currently set IP address: ${_ur_dyn_addr}"
+    else
+      logger Info "Currently set IP address: $(printf '%s' "${_ur_rrset}" | jq --raw-output '.records[0].value // "none"')"
+    fi
+    logger Info "Currently set TTL: ${_ur_dyn_ttl:-zone default}"
+
+    if [ "${_ur_dyn_addr}" != "" ] && [ "${_ur_dyn_ttl}" = "${record_ttl}" ]; then
+      logger Info "DNS record \"${record_name}\" is up to date - nothing to do."
+      return 0
+    fi
+
+    logger Info "DNS record \"${record_name}\" is no longer valid - updating record"
+
+    # change the TTL first, if needed (the API requires an explicit action for this)
+    if [ "${_ur_dyn_ttl}" != "${record_ttl}" ]; then
+      _ur_body=$(jq --null-input --argjson ttl "${record_ttl}" '{ttl: $ttl}')
+      if ! api_request POST "/zones/${zone_id}/rrsets/${record_name_encoded}/${_ur_type}/actions/change_ttl" "${_ur_body}"; then
+        logger Error "Unable to change TTL of record: \"${record_name}\" (curl error)."
+        return 1
+      fi
+      if [ "${API_HTTP_CODE}" != "201" ]; then
+        logger Error "Unable to change TTL of record: \"${record_name}\": HTTP ${API_HTTP_CODE} $(api_error_message)"
+        return 1
+      fi
+      _ur_action_id=$(printf '%s' "${API_RESPONSE}" | jq --raw-output '.action.id // empty')
+      if [ "${_ur_action_id}" != "" ] && ! wait_for_action "${_ur_action_id}"; then
+        return 1
+      fi
+    fi
+
+    # update the records
+    _ur_body=$(jq --null-input --arg value "${_ur_addr}" '{records: [{value: $value}]}')
+    if ! api_request POST "/zones/${zone_id}/rrsets/${record_name_encoded}/${_ur_type}/actions/set_records" "${_ur_body}"; then
+      logger Error "Unable to update record: \"${record_name}\" (curl error)."
+      return 1
+    fi
+    if [ "${API_HTTP_CODE}" != "201" ]; then
+      logger Error "Unable to update record: \"${record_name}\": HTTP ${API_HTTP_CODE} $(api_error_message)"
+      return 1
+    fi
+
+    _ur_action_id=$(printf '%s' "${API_RESPONSE}" | jq --raw-output '.action.id // empty')
+    if [ "${_ur_action_id}" != "" ] && ! wait_for_action "${_ur_action_id}"; then
+      return 1
+    fi
+
+    logger Info "DNS record \"${record_name}\" updated successfully"
+  fi
+
+  return 0
+}
+
 while getopts ":z:Z:n:t:T:h" opt; do
   case "$opt" in
     z  ) zone_id="${OPTARG}";;
@@ -209,31 +301,42 @@ record_name=$(printf '%s' "${record_name}" | sed 's/\.$//')
 # URL-encode the record name for use in API paths (e.g. '@' -> '%40')
 record_name_encoded=$(jq --raw-output --arg n "${record_name}" -n '$n | @uri')
 
-# get current public ip address
-if [ "${record_type}" = "AAAA" ]; then
-  logger Info "Using IPv6, because AAAA was set as record type."
-  cur_pub_addr=$(curl -s6 https://ip.hetzner.com | grep -E '^([0-9a-fA-F]{0,4}:){1,7}[0-9a-fA-F]{0,4}$')
-  if [ "${cur_pub_addr}" = "" ]; then
-    logger Error "It seems you don't have a IPv6 public address."
+# map primary record type to mandatory / best-effort pair
+case "${record_type}" in
+  A)
+    primary_type="A"
+    secondary_type="AAAA"
+    primary_missing_msg="Apparently there is a problem in determining the public ip address."
+    ;;
+  AAAA)
+    primary_type="AAAA"
+    secondary_type="A"
+    primary_missing_msg="It seems you don't have a IPv6 public address."
+    ;;
+  *)
+    logger Error "Only record type \"A\" or \"AAAA\" are support for DynDNS."
     exit 1
-  else
-    logger Info "Current public IP address: ${cur_pub_addr}"
-  fi
-elif [ "${record_type}" = "A" ]; then
-  logger Info "Using IPv4, because A was set as record type."
-  cur_pub_addr=$(curl -s4 https://ip.hetzner.com | grep -E '^([0-9]+(\.|$)){4}')
-  if [ "${cur_pub_addr}" = "" ]; then
-    logger Error "Apparently there is a problem in determining the public ip address."
-    exit 1
-  else
-    logger Info "Current public IP address: ${cur_pub_addr}"
-  fi
+    ;;
+esac
+
+# get current public IPv4 and IPv6 addresses
+ipv4_addr=$(curl -s4 https://ip.hetzner.com | grep -E '^([0-9]+(\.|$)){4}')
+ipv6_addr=$(curl -s6 https://ip.hetzner.com | grep -E '^([0-9a-fA-F]{0,4}:){1,7}[0-9a-fA-F]{0,4}$')
+
+if [ "${primary_type}" = "A" ]; then
+  primary_addr="${ipv4_addr}"
+  secondary_addr="${ipv6_addr}"
 else
-  logger Error "Only record type \"A\" or \"AAAA\" are support for DynDNS."
+  primary_addr="${ipv6_addr}"
+  secondary_addr="${ipv4_addr}"
+fi
+
+if [ "${primary_addr}" = "" ]; then
+  logger Error "${primary_missing_msg}"
   exit 1
 fi
 
-# get the rrset (the new API manages RRSets, identified by name and type)
+# get all rrsets for this record name once (shared by A and AAAA)
 if ! api_request GET "/zones/${zone_id}/rrsets?name=${record_name_encoded}"; then
   logger Error "Could not retrieve RRSets (curl error)."
   exit 1
@@ -244,84 +347,20 @@ if [ "${API_HTTP_CODE}" != "200" ]; then
   exit 1
 fi
 
-rrset_info=$(printf '%s' "${API_RESPONSE}" | jq --compact-output --arg name "${record_name}" --arg type "${record_type}" \
-  '.rrsets[] | select(.name == $name and .type == $type)')
+rrsets_json="${API_RESPONSE}"
 
-logger Info "RRSet: ${record_name}/${record_type}"
+exit_code=0
 
-if [ "${rrset_info}" = "" ]; then
-# create a new rrset
-  echo "DNS record \"${record_name}\" does not exist - will be created."
-  create_body=$(jq --null-input --arg name "${record_name}" --arg type "${record_type}" \
-    --argjson ttl "${record_ttl}" --arg value "${cur_pub_addr}" \
-    '{name: $name, type: $type, ttl: $ttl, records: [{value: $value}]}')
-
-  if ! api_request POST "/zones/${zone_id}/rrsets" "${create_body}"; then
-    logger Error "Unable to create record: \"${record_name}\" (curl error)."
-    exit 1
-  fi
-  if [ "${API_HTTP_CODE}" != "201" ]; then
-    logger Error "Unable to create record: \"${record_name}\": HTTP ${API_HTTP_CODE} $(api_error_message)"
-    exit 1
-  fi
-
-  action_id=$(printf '%s' "${API_RESPONSE}" | jq --raw-output '.action.id // empty')
-  if [ "${action_id}" != "" ] && ! wait_for_action "${action_id}"; then
-    exit 1
-  fi
-  logger Info "DNS record \"${record_name}\" created successfully with ${cur_pub_addr}"
-else
-# check if update is needed
-  cur_dyn_addr=$(printf '%s' "${rrset_info}" | jq --raw-output --arg value "${cur_pub_addr}" \
-    '.records[] | select((.value | ascii_downcase) == ($value | ascii_downcase)) | .value' | head -n 1)
-  cur_dyn_ttl=$(printf '%s' "${rrset_info}" | jq --raw-output '.ttl // empty')
-
-  if [ "${cur_dyn_addr}" != "" ]; then
-    logger Info "Currently set IP address: ${cur_dyn_addr}"
-  else
-    logger Info "Currently set IP address: $(printf '%s' "${rrset_info}" | jq --raw-output '.records[0].value // "none"')"
-  fi
-  logger Info "Currently set TTL: ${cur_dyn_ttl:-zone default}"
-
-  if [ "${cur_dyn_addr}" != "" ] && [ "${cur_dyn_ttl}" = "${record_ttl}" ]; then
-    logger Info "DNS record \"${record_name}\" is up to date - nothing to do."
-    exit 0
-  fi
-
-  logger Info "DNS record \"${record_name}\" is no longer valid - updating record"
-
-  # change the TTL first, if needed (the API requires an explicit action for this)
-  if [ "${cur_dyn_ttl}" != "${record_ttl}" ]; then
-    ttl_body=$(jq --null-input --argjson ttl "${record_ttl}" '{ttl: $ttl}')
-    if ! api_request POST "/zones/${zone_id}/rrsets/${record_name_encoded}/${record_type}/actions/change_ttl" "${ttl_body}"; then
-      logger Error "Unable to change TTL of record: \"${record_name}\" (curl error)."
-      exit 1
-    fi
-    if [ "${API_HTTP_CODE}" != "201" ]; then
-      logger Error "Unable to change TTL of record: \"${record_name}\": HTTP ${API_HTTP_CODE} $(api_error_message)"
-      exit 1
-    fi
-    action_id=$(printf '%s' "${API_RESPONSE}" | jq --raw-output '.action.id // empty')
-    if [ "${action_id}" != "" ] && ! wait_for_action "${action_id}"; then
-      exit 1
-    fi
-  fi
-
-  # update the records
-  set_body=$(jq --null-input --arg value "${cur_pub_addr}" '{records: [{value: $value}]}')
-  if ! api_request POST "/zones/${zone_id}/rrsets/${record_name_encoded}/${record_type}/actions/set_records" "${set_body}"; then
-    logger Error "Unable to update record: \"${record_name}\" (curl error)."
-    exit 1
-  fi
-  if [ "${API_HTTP_CODE}" != "201" ]; then
-    logger Error "Unable to update record: \"${record_name}\": HTTP ${API_HTTP_CODE} $(api_error_message)"
-    exit 1
-  fi
-
-  action_id=$(printf '%s' "${API_RESPONSE}" | jq --raw-output '.action.id // empty')
-  if [ "${action_id}" != "" ] && ! wait_for_action "${action_id}"; then
-    exit 1
-  fi
-
-  logger Info "DNS record \"${record_name}\" updated successfully"
+if ! update_rrset "${primary_type}" "${primary_addr}"; then
+  exit_code=1
 fi
+
+if [ "${secondary_addr}" != "" ]; then
+  if ! update_rrset "${secondary_type}" "${secondary_addr}"; then
+    exit_code=1
+  fi
+else
+  logger Info "No public address available for ${secondary_type} record - skipping."
+fi
+
+exit "${exit_code}"
