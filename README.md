@@ -34,6 +34,10 @@ As soon as the token is deposited, the script can be called with the appropriate
 
 Since v2.1 the script is dual-stack capable: one run updates (or creates) both the A record (IPv4) and the AAAA record (IPv6) for the same record name, both with the same TTL. The `-T` parameter selects the primary record type; the other address family is updated as well whenever a public address for it is available. With `-T A` (the default) a public IPv4 address is mandatory — if none can be determined the script exits with an error — while a missing IPv6 address only skips the AAAA record. With `-T AAAA` it is the other way around: the IPv6 address is mandatory, the A record is updated best-effort.
 
+**Upgrading from earlier versions:**
+- If you previously ran two separate cronjobs for the same record (`-T A` and `-T AAAA`), collapse them into a single cronjob. Because each run now updates both families, two concurrent runs will race on the same RRSets.
+- An AAAA record is now created automatically whenever outbound IPv6 connectivity is available. Make sure your firewall permits inbound IPv6 traffic before relying on that record, and keep in mind that the script publishes the host's outbound IPv6 source address, which on systems with IPv6 privacy extensions enabled may be a temporary address that rotates periodically.
+
 > **Note:** The old `-r <Record ID>` parameter was removed. In the new API, records (RRSets) are identified by their name and type instead of an ID. If a record does not exist yet, it is created automatically.
 
 ```
@@ -131,5 +135,4 @@ curl -X "POST" "https://api.hetzner.cloud/v1/zones/${zone_id}/rrsets" \
     { "value": "'"${yourpublicip}"'" }
   ]
 }'
-```
 ```

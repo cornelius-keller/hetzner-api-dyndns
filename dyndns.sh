@@ -61,17 +61,17 @@ api_request() {
   _api_body=$3
 
   if [ "${_api_method}" = "GET" ]; then
-    API_RESPONSE=$(curl -sS --location \
+    API_RESPONSE=$(printf 'header = "Authorization: Bearer %s"\n' "${auth_api_token}" | curl -sS --config - --location \
+      --connect-timeout 10 --max-time 30 \
       --header 'Accept: application/json' \
-      --header "Authorization: Bearer ${auth_api_token}" \
       --write-out '\n%{http_code}' \
       "${api_base}${_api_path}") || return 1
   else
-    API_RESPONSE=$(curl -sS --location \
+    API_RESPONSE=$(printf 'header = "Authorization: Bearer %s"\n' "${auth_api_token}" | curl -sS --config - --location \
+      --connect-timeout 10 --max-time 30 \
       --request "${_api_method}" \
       --header 'Accept: application/json' \
       --header 'Content-Type: application/json' \
-      --header "Authorization: Bearer ${auth_api_token}" \
       --write-out '\n%{http_code}' \
       --data "${_api_body}" \
       "${api_base}${_api_path}") || return 1
@@ -131,7 +131,7 @@ update_rrset() {
   _ur_type=$1
   _ur_addr=$2
 
-  logger Info "Updating ${_ur_type} record with ${_ur_addr}"
+  logger Info "Checking ${_ur_type} record with ${_ur_addr}"
 
   _ur_rrset=$(printf '%s' "${rrsets_json}" | jq --compact-output --arg name "${record_name}" --arg type "${_ur_type}" \
     '.rrsets[] | select(.name == $name and .type == $type)')
@@ -146,11 +146,11 @@ update_rrset() {
       '{name: $name, type: $type, ttl: $ttl, records: [{value: $value}]}')
 
     if ! api_request POST "/zones/${zone_id}/rrsets" "${_ur_body}"; then
-      logger Error "Unable to create record: \"${record_name}\" (curl error)."
+      logger Error "Unable to create record: \"${record_name}/${_ur_type}\" (curl error)."
       return 1
     fi
     if [ "${API_HTTP_CODE}" != "201" ]; then
-      logger Error "Unable to create record: \"${record_name}\": HTTP ${API_HTTP_CODE} $(api_error_message)"
+      logger Error "Unable to create record: \"${record_name}/${_ur_type}\": HTTP ${API_HTTP_CODE} $(api_error_message)"
       return 1
     fi
 
@@ -158,21 +158,22 @@ update_rrset() {
     if [ "${_ur_action_id}" != "" ] && ! wait_for_action "${_ur_action_id}"; then
       return 1
     fi
-    logger Info "DNS record \"${record_name}\" created successfully with ${_ur_addr}"
+    logger Info "DNS record \"${record_name}/${_ur_type}\" created successfully with ${_ur_addr}"
   else
     # check if update is needed
-    _ur_dyn_addr=$(printf '%s' "${_ur_rrset}" | jq --raw-output --arg value "${_ur_addr}" \
-      '.records[] | select((.value | ascii_downcase) == ($value | ascii_downcase)) | .value' | head -n 1)
+    _ur_val_match=$(printf '%s' "${_ur_rrset}" | jq --raw-output --arg value "${_ur_addr}" \
+      'if ((.records // []) | length) == 1 and ((.records[0].value | ascii_downcase) == ($value | ascii_downcase)) then "yes" else "no" end')
     _ur_dyn_ttl=$(printf '%s' "${_ur_rrset}" | jq --raw-output '.ttl // empty')
+    _ur_rec_count=$(printf '%s' "${_ur_rrset}" | jq --raw-output '(.records // []) | length')
 
-    if [ "${_ur_dyn_addr}" != "" ]; then
-      logger Info "Currently set IP address: ${_ur_dyn_addr}"
+    if [ "${_ur_rec_count}" -gt 1 ]; then
+      logger Info "Currently set IP address: multiple"
     else
       logger Info "Currently set IP address: $(printf '%s' "${_ur_rrset}" | jq --raw-output '.records[0].value // "none"')"
     fi
     logger Info "Currently set TTL: ${_ur_dyn_ttl:-zone default}"
 
-    if [ "${_ur_dyn_addr}" != "" ] && [ "${_ur_dyn_ttl}" = "${record_ttl}" ]; then
+    if [ "${_ur_val_match}" = "yes" ] && [ "${_ur_dyn_ttl}" = "${record_ttl}" ]; then
       logger Info "DNS record \"${record_name}\" is up to date - nothing to do."
       return 0
     fi
@@ -183,11 +184,11 @@ update_rrset() {
     if [ "${_ur_dyn_ttl}" != "${record_ttl}" ]; then
       _ur_body=$(jq --null-input --argjson ttl "${record_ttl}" '{ttl: $ttl}')
       if ! api_request POST "/zones/${zone_id}/rrsets/${record_name_encoded}/${_ur_type}/actions/change_ttl" "${_ur_body}"; then
-        logger Error "Unable to change TTL of record: \"${record_name}\" (curl error)."
+        logger Error "Unable to change TTL of record: \"${record_name}/${_ur_type}\" (curl error)."
         return 1
       fi
       if [ "${API_HTTP_CODE}" != "201" ]; then
-        logger Error "Unable to change TTL of record: \"${record_name}\": HTTP ${API_HTTP_CODE} $(api_error_message)"
+        logger Error "Unable to change TTL of record: \"${record_name}/${_ur_type}\": HTTP ${API_HTTP_CODE} $(api_error_message)"
         return 1
       fi
       _ur_action_id=$(printf '%s' "${API_RESPONSE}" | jq --raw-output '.action.id // empty')
@@ -196,23 +197,25 @@ update_rrset() {
       fi
     fi
 
-    # update the records
-    _ur_body=$(jq --null-input --arg value "${_ur_addr}" '{records: [{value: $value}]}')
-    if ! api_request POST "/zones/${zone_id}/rrsets/${record_name_encoded}/${_ur_type}/actions/set_records" "${_ur_body}"; then
-      logger Error "Unable to update record: \"${record_name}\" (curl error)."
-      return 1
-    fi
-    if [ "${API_HTTP_CODE}" != "201" ]; then
-      logger Error "Unable to update record: \"${record_name}\": HTTP ${API_HTTP_CODE} $(api_error_message)"
-      return 1
+    # update the records only if the value differs (or RRSet does not hold a single record)
+    if [ "${_ur_val_match}" != "yes" ]; then
+      _ur_body=$(jq --null-input --arg value "${_ur_addr}" '{records: [{value: $value}]}')
+      if ! api_request POST "/zones/${zone_id}/rrsets/${record_name_encoded}/${_ur_type}/actions/set_records" "${_ur_body}"; then
+        logger Error "Unable to update record: \"${record_name}/${_ur_type}\" (curl error)."
+        return 1
+      fi
+      if [ "${API_HTTP_CODE}" != "201" ]; then
+        logger Error "Unable to update record: \"${record_name}/${_ur_type}\": HTTP ${API_HTTP_CODE} $(api_error_message)"
+        return 1
+      fi
+
+      _ur_action_id=$(printf '%s' "${API_RESPONSE}" | jq --raw-output '.action.id // empty')
+      if [ "${_ur_action_id}" != "" ] && ! wait_for_action "${_ur_action_id}"; then
+        return 1
+      fi
     fi
 
-    _ur_action_id=$(printf '%s' "${API_RESPONSE}" | jq --raw-output '.action.id // empty')
-    if [ "${_ur_action_id}" != "" ] && ! wait_for_action "${_ur_action_id}"; then
-      return 1
-    fi
-
-    logger Info "DNS record \"${record_name}\" updated successfully"
+    logger Info "DNS record \"${record_name}/${_ur_type}\" updated successfully"
   fi
 
   return 0
@@ -249,44 +252,19 @@ fi
 
 # Check TTL is numeric (the API only accepts integers >= 60)
 case "${record_ttl}" in
-  ''|*[!0-9]*)
+  ''|*[!0-9]*|0[0-9]*)
     logger Error "TTL must be an integer (got '${record_ttl}')."
     exit 1
     ;;
 esac
 
-# get all zones
-if ! api_request GET "/zones"; then
-  logger Error "Could not retrieve zones (curl error)."
-  exit 1
-fi
-
-if [ "${API_HTTP_CODE}" != "200" ]; then
-  logger Error "Could not retrieve zones: HTTP ${API_HTTP_CODE} $(api_error_message)"
-  exit 1
-fi
-
-# check if either zone_id or zone_name is correct
-if [ "$(printf '%s' "${API_RESPONSE}" | jq --raw-output '.zones[] | select(.name=="'"${zone_name}"'") | .id')" = "" ] && \
-   [ "$(printf '%s' "${API_RESPONSE}" | jq --raw-output '.zones[] | select((.id|tostring)=="'"${zone_id}"'") | .name')" = "" ]; then
+# Validate required zone, record name, and record type before making any API call
+if [ "${zone_id}" = "" ] && [ "${zone_name}" = "" ]; then
   logger Error "Something went wrong. Could not find Zone ID."
   logger Error "Check your inputs of either -z <Zone ID> or -Z <Zone Name>."
   logger Error "Use -h to display help."
   exit 1
 fi
-
-# get zone_id if zone_name is given and in zones
-if [ "${zone_id}" = "" ]; then
-  zone_id=$(printf '%s' "${API_RESPONSE}" | jq --raw-output '.zones[] | select(.name=="'"${zone_name}"'") | .id')
-fi
-
-# get zone_name if zone_id is given and in zones
-if [ "${zone_name}" = "" ]; then
-  zone_name=$(printf '%s' "${API_RESPONSE}" | jq --raw-output '.zones[] | select((.id|tostring)=="'"${zone_id}"'") | .name')
-fi
-
-logger Info "Zone_ID: ${zone_id}"
-logger Info "Zone_Name: ${zone_name}"
 
 if [ "${record_name}" = "" ]; then
   logger Error "Missing option for record name: -n <Record Name>"
@@ -297,6 +275,67 @@ fi
 # record names must be lowercase and must not end with a dot
 record_name=$(printf '%s' "${record_name}" | tr '[:upper:]' '[:lower:]')
 record_name=$(printf '%s' "${record_name}" | sed 's/\.$//')
+
+if [ "${record_name}" = "" ]; then
+  logger Error "Missing option for record name: -n <Record Name>"
+  logger Error "Use -h to display help."
+  exit 1
+fi
+
+case "${record_type}" in
+  A|AAAA) ;;
+  *)
+    logger Error "Only record type \"A\" or \"AAAA\" are support for DynDNS."
+    exit 1
+    ;;
+esac
+
+# resolve zone via direct id_or_name lookup (avoids pagination)
+if [ "${zone_id}" != "" ]; then
+  zone_lookup=$(jq -rn --arg n "${zone_id}" '$n | @uri')
+else
+  zone_lookup=$(jq -rn --arg n "${zone_name}" '$n | @uri')
+fi
+
+if ! api_request GET "/zones/${zone_lookup}"; then
+  logger Error "Could not retrieve zone (curl error)."
+  exit 1
+fi
+
+if [ "${API_HTTP_CODE}" != "200" ]; then
+  logger Error "Something went wrong. Could not find Zone ID: HTTP ${API_HTTP_CODE} $(api_error_message)"
+  logger Error "Check your inputs of either -z <Zone ID> or -Z <Zone Name>."
+  logger Error "Use -h to display help."
+  exit 1
+fi
+
+resolved_zone_id=$(printf '%s' "${API_RESPONSE}" | jq --raw-output '.zone.id // empty')
+resolved_zone_name=$(printf '%s' "${API_RESPONSE}" | jq --raw-output '.zone.name // empty')
+
+if [ "${zone_id}" != "" ] && [ "${zone_name}" != "" ]; then
+  if [ "${resolved_zone_name}" != "${zone_name}" ]; then
+    logger Error "Something went wrong. Could not find Zone ID."
+    logger Error "Check your inputs of either -z <Zone ID> or -Z <Zone Name>."
+    logger Error "Use -h to display help."
+    exit 1
+  fi
+  zone_id="${resolved_zone_id}"
+elif [ "${zone_id}" != "" ]; then
+  zone_id="${resolved_zone_id}"
+  zone_name="${resolved_zone_name}"
+else
+  zone_id="${resolved_zone_id}"
+fi
+
+if [ "${zone_id}" = "" ] || [ "${zone_name}" = "" ]; then
+  logger Error "Something went wrong. Could not find Zone ID."
+  logger Error "Check your inputs of either -z <Zone ID> or -Z <Zone Name>."
+  logger Error "Use -h to display help."
+  exit 1
+fi
+
+logger Info "Zone_ID: ${zone_id}"
+logger Info "Zone_Name: ${zone_name}"
 
 # URL-encode the record name for use in API paths (e.g. '@' -> '%40')
 record_name_encoded=$(jq --raw-output --arg n "${record_name}" -n '$n | @uri')
@@ -320,8 +359,8 @@ case "${record_type}" in
 esac
 
 # get current public IPv4 and IPv6 addresses
-ipv4_addr=$(curl -s4 https://ip.hetzner.com | grep -E '^([0-9]+(\.|$)){4}')
-ipv6_addr=$(curl -s6 https://ip.hetzner.com | grep -E '^([0-9a-fA-F]{0,4}:){1,7}[0-9a-fA-F]{0,4}$')
+ipv4_addr=$(curl -s4 --connect-timeout 5 --max-time 15 https://ip.hetzner.com | grep -E '^([0-9]{1,3}\.){3}[0-9]{1,3}$')
+ipv6_addr=$(curl -s6 --connect-timeout 5 --max-time 15 https://ip.hetzner.com | grep -E '^[0-9a-fA-F]{1,4}(:[0-9a-fA-F]{0,4}){2,7}$')
 
 if [ "${primary_type}" = "A" ]; then
   primary_addr="${ipv4_addr}"
