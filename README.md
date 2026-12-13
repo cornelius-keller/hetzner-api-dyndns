@@ -1,20 +1,25 @@
 # Hetzner API DynDNS
 
-A small script to dynamically update DNS records using the Hetzner DNS-API. Feel free to propose changes.
+A small script to dynamically update DNS records using the Hetzner Cloud DNS-API. Feel free to propose changes.
 
-**Hetzner DNS API Doc:**
+**Heads up:** Hetzner shut down the old DNS Console & API (`dns.hetzner.com`) in May 2026 and moved DNS into the Hetzner Console. This script (v2.0) targets the new Hetzner Cloud DNS API.
 
-https://dns.hetzner.com/api-docs/
+**Hetzner Cloud DNS API Doc:**
+
+https://docs.hetzner.cloud/reference/cloud#zones
 
 # Preparations
 
 ## Install tools
 
 - [`curl`](https://curl.se/)
-- [`jq`](https://stedolan.github.io/jq/): [install](https://stedolan.github.io/jq/download/)
+- [`jq`](https://jqlang.github.io/jq/): [install](https://jqlang.github.io/jq/download/)
 
 ## Generate Access Token
-First, a new access token must be created in the [Hetzner DNS Console](https://dns.hetzner.com/). This should be copied immediately, because for security reasons it will not be possible to display the token later. But you can generate as many tokens as you like.
+
+First, a new access token must be created in the [Hetzner Console](https://console.hetzner.com/) (Project → Security → API Tokens). It needs **Read & Write** permissions, and the DNS zone must be located in the same project as the token. This should be copied immediately, because for security reasons it will not be possible to display the token later. But you can generate as many tokens as you like.
+
+> **Note:** Tokens created in the old DNS Console (dns.hetzner.com) do not work with the new API. Make sure your zone has been migrated to the Hetzner Console.
 
 # Usage
 You store your Access Token either in the script or set it as an OS environment variable. To store it in the script replace `<your-hetzner-dns-api-token>` in the following line in the script.
@@ -26,11 +31,14 @@ auth_api_token=${HETZNER_AUTH_API_TOKEN:-'<your-hetzner-dns-api-token>'}
 ```
 
 As soon as the token is deposited, the script can be called with the appropriate parameters. This allows several DynDNS records to be created in different zones. Optionally, the TTL and the record type can be specified. It is advisable to keep the TTL as low as possible, so that changed records are used as soon as possible.
+
+> **Note:** The old `-r <Record ID>` parameter was removed. In the new API, records (RRSets) are identified by their name and type instead of an ID. If a record does not exist yet, it is created automatically.
+
 ```
-./dyndns.sh [ -z <Zone ID> | -Z <zone_name> ] [-r <Record ID>] -n <Record Name> [-t <TTL>] [-T <Record Type>]
+./dyndns.sh [ -z <Zone ID> | -Z <Zone Name> ] -n <Record Name> [-t <TTL>] [-T <Record Type>]
 ```
 
-To keep your DynDNS Records up to date, you have to create a cronjob that calls the script periodically. 
+To keep your DynDNS Records up to date, you have to create a cronjob that calls the script periodically.
 
 **Examples:**
 You have several possibilities to call the script. In these examples it is called periodically every 5 minutes and updates the DNS entry if necessary.
@@ -57,12 +65,13 @@ You can use the following enviroment variables.
 
 |NAME                   | Value                            | Description                                                     |
 |:----------------------|----------------------------------|:----------------------------------------------------------------|
-|HETZNER_AUTH_API_TOKEN | 925bf046408b55c313740eef2bc18b1e | Your Hetzner API access token                                   |
+|HETZNER_AUTH_API_TOKEN | 925bf046408b55c313740eef2bc18b1e | Your Hetzner API access token (Hetzner Console, Read & Write)   |
 |HETZNER_ZONE_NAME      | example.com                      | The zone name                                                   |
-|HETZNER_ZONE_ID        | DaGaoE6YzDTQHKxrtzfkTx           | The zone ID. Use either the zone name or the zone ID. Not both. |
+|HETZNER_ZONE_ID        | 816467                           | The zone ID. Use either the zone name or the zone ID. Not both. |
 |HETZNER_RECORD_NAME    | dyn                              | The record name. '@' to set the record for the zone itself.     |
 |HETZNER_RECORD_TTL     | 120                              | The TTL of the record. Default(60)                              |
 |HETZNER_RECORD_TYPE    | AAAA                             | The record type. Either A for IPv4 or AAAA for IPv6. Default(A) |
+|HETZNER_API            | https://api.hetzner.cloud/v1     | API base URL. Override only for testing.                        |
 
 # Help
 Type `-h` to display help page.
@@ -70,53 +79,52 @@ Type `-h` to display help page.
 ./dyndns.sh -h
 ```
 ```
-exec: ./dyndns.sh -Z <Zone Name> -n <Record Name>
+exec: ./dyndns.sh [ -z <Zone ID> | -Z <Zone Name> ] -n <Record Name>
 
 parameters:
   -z  - Zone ID
-  -Z  - Zone Name
-  -r  - Record ID
-  -n  - Record name
+  -Z  - Zone name
+  -n  - Record name ('@' for the zone apex)
 
 optional parameters:
   -t  - TTL (Default: 60)
   -T  - Record type (Default: A)
 
 help:
-  -h  - Show Help 
+  -h  - Show Help
 
 example:
-  .exec: ./dyndns.sh -Z example.com -n dyn -T AAAA
-  .exec: ./dyndns.sh -z 98jFjsd8dh1GHasdf7a8hJG7 -r AHD82h347fGAF1 -n dyn
+  .exec: ./dyndns.sh -Z example.com -n dyn
+  .exec: ./dyndns.sh -z 816467 -n dyn -T AAAA
 
-``` 
+```
 # Additional stuff
 ## Get all Zones
 If you want to get all zones in your account and check the desired zone ID.
 ```
-curl "https://dns.hetzner.com/api/v1/zones" -H \
-'Auth-API-Token: ${apitoken}' | jq
+curl -H "Authorization: Bearer ${apitoken}" "https://api.hetzner.cloud/v1/zones" | jq
 ```
-## Get a record ID
-If you want to get a record ID manually you may use the following curl command.
+## Get an RRSet (record)
+In the new API, records are grouped into RRSets, identified by name and type.
 ```
 curl -s --location \
-    --request GET 'https://dns.hetzner.com/api/v1/records?zone_id='${zone_id} \
-    --header 'Auth-API-Token: '${apitoken} | \
-    jq --raw-output '.records[] | select(.type == "'${record_type}'") | select(.name == "'{record_name}'") | .id'
+    --request GET "https://api.hetzner.cloud/v1/zones/${zone_id}/rrsets?name=${record_name}" \
+    --header "Authorization: Bearer ${apitoken}" | \
+    jq '.rrsets[] | select(.type == "'"${record_type}"'")'
 ```
 ## Add Record manually
-Use the previously obtained zone ID to create a dns record. 
-In the output you get the record ID. This is needed for the script and should therefore be noted.
+Use the zone ID to create an RRSet with a single record. Note that the API returns an asynchronous action which must complete before the change is applied.
 ```
-curl -X "POST" "https://dns.hetzner.com/api/v1/records" \
+curl -X "POST" "https://api.hetzner.cloud/v1/zones/${zone_id}/rrsets" \
      -H 'Content-Type: application/json' \
-     -H 'Auth-API-Token: ${apitoken}' \
-     -d $'{
-  "value": "${yourpublicip}",
-  "ttl": 60,
-  "type": "A",
+     -H "Authorization: Bearer ${apitoken}" \
+     -d '{
   "name": "dyn",
-  "zone_id": "${zoneID}"
+  "type": "A",
+  "ttl": 60,
+  "records": [
+    { "value": "'"${yourpublicip}"'" }
+  ]
 }'
+```
 ```
